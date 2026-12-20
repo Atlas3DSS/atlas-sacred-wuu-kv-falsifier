@@ -1,0 +1,68 @@
+{
+  "schema_version": "atlas-brine-pool-kv/v1",
+  "date_utc": "2026-12-20T00:26:00Z",
+  "model": "Qwen3.5-4B (frozen fp32, Tesla V100-PCIE-32GB)",
+  "source_receipts": {
+    "PVFT-D4-E8-POLYTOPE-KV-01": "att-7726e764",
+    "PVFT-MALL-KV-01": "att-efaa49f5",
+    "PVFT-INVERSE-ANCHOR-KV-01": "att-bb08e441"
+  },
+  "killed_hypotheses": [
+    {
+      "id": "BRINE-KV-01",
+      "study": "PVFT-D4-E8-POLYTOPE-KV-01",
+      "gate": "G6_CUBEMAP_GNOMONIC_BEATS_MATCHED_BLK8_Z",
+      "verdict": "FALSIFIED_REDUNDANT",
+      "evidence": "Gnomonic cube-map face projection produced byte-identical NLL (1.74285 == 1.74285) and MSE (0.1503 == 0.1503) to per-block absmax scalar Z at higher bitrate (2.250 vs 1.805 b/d) because absmax already pins the dominant coordinate to +-1.0."
+    },
+    {
+      "id": "BRINE-KV-02",
+      "study": "PVFT-D4-E8-POLYTOPE-KV-01",
+      "gate": "G4_PYRAMID_ONLY_BULLSHIT_CONFIRMED",
+      "verdict": "USELESS_ALONE",
+      "evidence": "Standalone 4D Half-Cube / Cross-Polytope (8 verts, 0.749 b/d) scored 0/32 Pure-TOCK & Hybrid recall and NLL 2.11949 (+0.42659 over fp32; +0.36379 worse than 24-Cell)."
+    },
+    {
+      "id": "BRINE-KV-03",
+      "study": "PVFT-D4-E8-POLYTOPE-KV-01",
+      "gate": "G5_PVQ_L1_PYRAMID_BEATS_MATCHED_BLK8_Z (K=6 recall drop)",
+      "verdict": "FALSIFIED_AT_K6_RECALL",
+      "evidence": "Raw Fischer PVQ d=8 K=6 (1.840 b/d) cut K/V MSE -49%/-64% vs blkZ_raw (15/16 prose docs) but zeroed small coordinates and dropped Pure-TOCK K=16 recall from 7/32 to 2/32, while trailing blkZ_had_b2 on prose by 0.0021 nats."
+    },
+    {
+      "id": "BRINE-KV-04",
+      "study": "PVFT-MALL-KV-01",
+      "gate": "G1_DEAD_MALL_COEXTINCTION & G1B_NONSINK_DEAD_MALL_COEXTINCTION",
+      "verdict": "FALSIFIED",
+      "evidence": "Evicting top 5% anchors caused 1.53x (<5x) prose delta-NLL vs bottom 5% peripherals; protecting sinks 0..3 flipped the ratio to 0.11x (+0.00158 vs +0.01434 nats)."
+    },
+    {
+      "id": "BRINE-KV-05",
+      "study": "PVFT-MALL-KV-01",
+      "gate": "G2_PASHIGIAN_GOULD_ANCHOR_BEATS_H2O_AND_STREAMINGLLM_AT_25PCT",
+      "verdict": "FALSIFIED",
+      "evidence": "2-hop Pashigian-Gould spillover correlated r=0.9801 with raw H2O, doubled early-position bias, lost 13/16 prose docs to H2O (1.84716 vs 1.83863) and 15/16 with matched 20% recency."
+    },
+    {
+      "id": "BRINE-KV-06",
+      "study": "PVFT-INVERSE-ANCHOR-KV-01",
+      "gate": "G1_OPPOSITE_SIGNAL_SURVIVES_POSITION_DECONFOUND, G2, G3",
+      "verdict": "FALSIFIED_POSITION_BIAS",
+      "evidence": "Normalizing cumulative attention by downstream query count M_j = D_j/(L-j) flipped position correlation from -0.5935 to +0.3895 and reversed 5% eviction damage ratio 13.8x (0.173x -> 2.393x). Raw inverse-anchor eviction was purely a proxy for LRU."
+    },
+    {
+      "id": "BRINE-KV-07",
+      "study": "PVFT-MALL-KV-01 & PVFT-INVERSE-ANCHOR-KV-01",
+      "gate": "Enclosed 25% KV Eviction for Exact Multi-Entity Recall",
+      "verdict": "FALSIFIED_UNIVERSALLY",
+      "evidence": "Every enclosed-corridor 25% eviction policy (LRU, StreamingLLM, H2O, SnapKV-obs16, Anchor-Spillover, Huff, PosNorm, Peakiness, Invert) collapsed to 0-4/32 (0-12.5%) on K=16 recall vs 14/32 (43.8% Hybrid) / 10/32 (31.2% Pure-TOCK) for Strip-Mall PVS Direct Bay."
+    }
+  ],
+  "surviving_or_actionable_mechanisms": [
+    "Strip-Mall PVS Direct Bay at 25% KV: 14/32 Hybrid (+34.4 pp over best enclosed 25%) and 10/32 Pure-TOCK (beating uncompressed 100% Pure-TOCK 9/32, McNemar p=0.0391).",
+    "Position-normalized mean attention M_j = D_j/(L-j) (sink4_posnorm_high_25): lowest 25%-KV prose NLL (1.80763), beating H2O (1.83863), SnapKV-obs16 (1.82967), and StreamingLLM (1.81952).",
+    "Raw 24-Cell (4-Cube U 2*J1) at 1.136 b/d: beats Hadamard+4-Cube 16/16 prose docs (1.75570 vs 1.84535) and Hybrid recall (7/32 vs 4/32) without running a Hadamard transform.",
+    "Hadamard + Conway-Sloane E8 (det=1, zero bitrate cheat) at b=2: -15.32% K/V MSE, -39% excess NLL (11/16 docs), 11/32 vs 6/32 Hybrid recall at lower entropy (1.184 vs 1.286 b/d).",
+    "Raw Fischer PVQ d=8 K=16 (2.982 b/d): halves K/V MSE vs matched blk8 Hadamard+Z (0.0131/0.0120 vs 0.0206/0.0204) with 15/32 Hybrid recall without Hadamard."
+  ]
+}
