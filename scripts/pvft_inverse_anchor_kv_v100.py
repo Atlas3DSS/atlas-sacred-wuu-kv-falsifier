@@ -1,26 +1,22 @@
 #!/usr/bin/env python3
-"""
-PVFT-INVERSE-ANCHOR-KV-01 (Live GPU Silicon — Frozen Qwen3.5-4B on Quincy V100)
-Deconfounds and tests the 0.11x opposite signal discovered in PVFT-MALL-KV-01 (att-efaa49f5),
-where evicting the top 5% non-sink high-attention tokens caused 9x LESS prose NLL damage
-(+0.00158 nats) than evicting the bottom 5% peripheral tokens (+0.01434 nats).
+"""Position-bias deconfound and inverse-anchor KV falsifier for Qwen3.5-4B.
 
-Tests two competing causal hypotheses under S=0 prior:
-  H_A (Early-Position Cumulative Bias): raw D_j = sum_{i>=j} A_{ij} favors early tokens purely
-      because early tokens have more downstream queries (L - j). Position-normalizing
-      M_j = D_j / (L - j) flips the sign back, and keeping low-D_j is just hidden LRU!
-  H_B (Genuine Non-Sink Stopword Redundancy): even after position normalization, high-mean
-      non-sink tokens are flat structural stopwords safe to evict, while low-mean or high-peakiness
-      (max/mean burstiness) tokens carry sharp query-selective facts.
+Implements the pre-registered ``PVFT-INVERSE-ANCHOR-KV-01`` falsification
+study on frozen ``Qwen3.5-4B`` TOCK full-attention KV caches. Deconfounds the
+``0.11x`` opposite eviction signal observed in ``PVFT-MALL-KV-01`` by testing
+two competing causal hypotheses:
 
-Anti-strawman baselines at 50% and 25% KV budget (zero weight edits, real PyTorch forward):
-  - StreamingLLM (Sink4 + LRU)
-  - H2O Direct (cumulative D_j)
-  - SnapKV-obs16 (Sink4 + 16-tok observation window + top keys attended by last 16 tokens)
-  - Raw Inverted H2O (Sink4 + lowest cumulative D_j)
-  - Position-Normalized H2O (Sink4 + highest M_j) & Inverted PosNorm (Sink4 + lowest M_j)
-  - Peakiness / Needle Selectivity (Sink4 + highest max/mean burstiness B_j)
-  - Hybrid 50% Recency + 50% {PosNorm-High, PosNorm-Invert, Peakiness}
+- ``H_A`` (Early-position cumulative bias): raw cumulative attention
+  ``D_j = sum_{i >= j} A_{ij}`` favors early tokens because they receive more
+  downstream queries ``(L - j)``; dividing by ``(L - j)`` restores the
+  expected eviction damage sign.
+- ``H_B`` (Genuine non-sink stopword redundancy): even after position
+  normalization, evicting high-mean non-sink tokens hurts less than evicting
+  low-mean or high-peakiness tokens.
+
+Benchmarks 29 policies (surgical 5% ablations, 50% KV, and 25% KV budgets)
+against StreamingLLM, H2O, and SnapKV-obs16 on K=16 multi-entity recall and
+16 post-cutoff ``UncheatableEval Dec 2026`` prose continuation documents.
 """
 from __future__ import annotations
 
@@ -45,15 +41,39 @@ ENTITY_ROOTS = [
     "ALCOR", "BERYL", "CALYX", "DORIAN", "ELARA", "FENRIS", "GALEN", "HELIOS",
     "IONIA", "JASPER", "KESTREL", "LYRA", "MIRA", "NEXUS", "ORION", "PYXIS",
     "QUARTZ", "RIGEL", "SOLIS", "TARN", "UMBRA", "VEXIL", "WRAITH", "XENON",
-    "YARROW", "ZENITH", "ASTRAL", "BOREAL", "CYGNUS", "DRACO", "ECLIPSE", "FORNAX",
+    "YARROW", "ZENITH", "ASTRAL", "BOREAL", "CYGNUS", "DRACO", "ECLIPSE",
+    "FORNAX",
 ]
+
+DEFAULT_MODEL_DIR = "/mnt/nvme/models/Qwen3.5-4B"
+DEFAULT_CORPUS_JSONL = (
+    "/mnt/storage16tb/qwen_dyad_g1_ticktock/data/"
+    "uncheatable_eval_dec2026_v1.jsonl"
+)
 
 
 def sha256_bytes(b: bytes) -> str:
+    """Compute the lowercase hexadecimal SHA-256 digest of a byte buffer.
+
+    Args:
+        b: Raw byte payload to hash.
+
+    Returns:
+        Hex-encoded 64-character SHA-256 digest string.
+    """
     return hashlib.sha256(b).hexdigest()
 
 
 def exact_mcnemar_p(a_ok: Sequence[bool], b_ok: Sequence[bool]) -> float:
+    """Compute the exact two-sided McNemar binomial test p-value.
+
+    Args:
+        a_ok: Boolean correctness outcomes for baseline policy A.
+        b_ok: Paired boolean correctness outcomes for candidate policy B.
+
+    Returns:
+        Exact two-sided p-value clamped to ``[0.0, 1.0]``.
+    """
     b = sum(1 for x, y in zip(a_ok, b_ok) if (not x) and y)
     c = sum(1 for x, y in zip(a_ok, b_ok) if x and (not y))
     n = b + c
@@ -65,6 +85,15 @@ def exact_mcnemar_p(a_ok: Sequence[bool], b_ok: Sequence[bool]) -> float:
 
 
 def find_tock_layers(model: torch.nn.Module) -> List[int]:
+    """Return layer indices corresponding to full-attention TOCK layers.
+
+    Args:
+        model: Loaded causal language model exposing ``config`` and
+            ``model.layers``.
+
+    Returns:
+        Sorted list of zero-based full-attention layer indices.
+    """
     cfg = getattr(model, "config", None)
     tc = getattr(cfg, "text_config", cfg)
     ltypes = getattr(tc, "layer_types", None)
@@ -72,10 +101,21 @@ def find_tock_layers(model: torch.nn.Module) -> List[int]:
         idx = [i for i, lt in enumerate(ltypes) if "full" in str(lt)]
         if idx:
             return idx
-    return [i for i, ly in enumerate(model.model.layers) if hasattr(ly, "self_attn")]
+    return [
+        i for i, ly in enumerate(model.model.layers)
+        if hasattr(ly, "self_attn")
+    ]
 
 
 def find_gdn_layers(model: torch.nn.Module) -> List[int]:
+    """Return layer indices corresponding to non-TOCK linear-attention layers.
+
+    Args:
+        model: Loaded causal language model exposing ``model.layers``.
+
+    Returns:
+        Sorted list of zero-based GDN layer indices.
+    """
     tock = set(find_tock_layers(model))
     return [i for i in range(len(model.model.layers)) if i not in tock]
 
@@ -89,9 +129,30 @@ def clone_and_evict_kv_cache(
     device: torch.device,
     keep_gdn_state: bool = True,
 ) -> Any:
-    tc = getattr(model.model, "config", getattr(model.config, "text_config", model.config))
+    """Physically evict non-selected KV positions from every TOCK layer.
+
+    Args:
+        model: Frozen causal language model providing the text configuration.
+        src_cache: Source prefill ``DynamicCache``.
+        tock_layers: Indices of full-attention layers to slice.
+        gdn_layers: Indices of linear-attention layers whose recurrent and
+            convolutional states are optionally copied.
+        keep_indices: Prefix token indices to retain in every TOCK layer.
+        device: Execution device for index selection.
+        keep_gdn_state: Whether to copy GDN recurrent/conv states into the
+            cloned cache (hybrid mode) or omit them (pure-TOCK mode).
+
+    Returns:
+        New ``DynamicCache`` containing only ``keep_indices`` in TOCK layers.
+    """
+    tc = getattr(
+        model.model,
+        "config",
+        getattr(model.config, "text_config", model.config),
+    )
     dst = DynamicCache(config=tc)
-    idx_t = torch.tensor(sorted(set(int(i) for i in keep_indices)), device=device, dtype=torch.long)
+    idx_sorted = sorted(set(int(i) for i in keep_indices))
+    idx_t = torch.tensor(idx_sorted, device=device, dtype=torch.long)
     for l_idx in tock_layers:
         ly_s = src_cache.layers[l_idx]
         k_sel = ly_s.keys.index_select(2, idx_t).clone()
@@ -103,10 +164,26 @@ def clone_and_evict_kv_cache(
             ly_d = dst.layers[l_idx]
             raw_rec = getattr(ly_s, "recurrent_states", None)
             raw_conv = getattr(ly_s, "conv_states", None)
-            rec_t = raw_rec.get(0) if isinstance(raw_rec, dict) else (raw_rec[0] if isinstance(raw_rec, list) else raw_rec)
-            conv_t = raw_conv.get(0) if isinstance(raw_conv, dict) else (raw_conv[0] if isinstance(raw_conv, list) else raw_conv)
-            if isinstance(rec_t, torch.Tensor) and isinstance(conv_t, torch.Tensor):
-                if hasattr(ly_d, "update_conv_state") and hasattr(ly_d, "update_recurrent_state"):
+            if isinstance(raw_rec, dict):
+                rec_t = raw_rec.get(0)
+            elif isinstance(raw_rec, list):
+                rec_t = raw_rec[0]
+            else:
+                rec_t = raw_rec
+            if isinstance(raw_conv, dict):
+                conv_t = raw_conv.get(0)
+            elif isinstance(raw_conv, list):
+                conv_t = raw_conv[0]
+            else:
+                conv_t = raw_conv
+            if (
+                isinstance(rec_t, torch.Tensor)
+                and isinstance(conv_t, torch.Tensor)
+            ):
+                if (
+                    hasattr(ly_d, "update_conv_state")
+                    and hasattr(ly_d, "update_recurrent_state")
+                ):
                     ly_d.update_conv_state(conv_t.clone())
                     ly_d.update_recurrent_state(rec_t.clone())
                 else:
@@ -128,6 +205,26 @@ def prefill_with_deconfounded_scores(
     tock_layers: Sequence[int],
     device: torch.device,
 ) -> Tuple[Any, Dict[str, List[float]], Dict[str, float]]:
+    """Run an eager prefill and compute position-deconfounded KV scores.
+
+    Computes raw cumulative H2O ``D_j``, downstream-count-normalized mean
+    attention ``M_j = D_j / (L - j)``, strictly downstream peakiness
+    ``max / (mean + 1e-6)``, SnapKV observation-window attention, and each
+    score's non-sink correlation with token position.
+
+    Args:
+        model: Frozen causal language model loaded with eager attention.
+        prefix_ids: Prefix token IDs of shape ``[1, L]``.
+        tock_layers: Indices of full-attention layers to hook.
+        device: Execution device.
+
+    Returns:
+        Tuple ``(past_key_values, scores, diagnostics)``.
+
+    Raises:
+        RuntimeError: If fewer than ``len(tock_layers)`` eager attention
+            matrices are captured by forward hooks.
+    """
     ids = prefix_ids.to(device)
     L = int(ids.shape[1])
     pos = torch.arange(0, L, device=device, dtype=torch.long).unsqueeze(0)
@@ -135,14 +232,26 @@ def prefill_with_deconfounded_scores(
     a_sum = torch.zeros((L, L), device=device, dtype=torch.float32)
     n_tock = 0
 
-    def _hook(_mod, _inp, output):
+    def _hook(_mod: Any, _inp: Any, output: Any) -> None:
+        """Accumulate head-averaged eager attention weights across TOCK layers.
+
+        Args:
+            _mod: Hooked self-attention module (unused).
+            _inp: Forward inputs tuple (unused).
+            output: Attention forward output tuple containing weights at ``1``.
+        """
         nonlocal n_tock
-        if not isinstance(output, tuple) or len(output) < 2 or output[1] is None:
+        if not isinstance(output, tuple) or len(output) < 2:
+            return
+        if output[1] is None:
             return
         a_sum.add_(output[1][0].float().mean(dim=0))
         n_tock += 1
 
-    handles = [model.model.layers[l_idx].self_attn.register_forward_hook(_hook) for l_idx in tock_layers]
+    handles = [
+        model.model.layers[l_idx].self_attn.register_forward_hook(_hook)
+        for l_idx in tock_layers
+    ]
     try:
         out = model.model(input_ids=ids, position_ids=pos, use_cache=True)
     finally:
@@ -150,34 +259,37 @@ def prefill_with_deconfounded_scores(
             h.remove()
 
     if n_tock != len(tock_layers):
-        raise RuntimeError(f"Expected {len(tock_layers)} TOCK eager attention matrices, got {n_tock}")
+        raise RuntimeError(
+            f"Expected {len(tock_layers)} TOCK eager attention matrices, "
+            f"got {n_tock}"
+        )
 
     pkv = out.past_key_values
-    a_bar = a_sum / float(n_tock)  # [L, L]
+    a_bar = a_sum / float(n_tock)
 
-    # 1. Raw cumulative H2O score D_j = sum_{i >= j} A_{ij}
     d_raw = a_bar.sum(dim=0)
-
-    # 2. Position-normalized mean attention M_j = D_j / (L - j) (exact query-count normalization!)
     downstream_cnt = torch.arange(L, 0, -1, device=device, dtype=torch.float32)
     m_posnorm = d_raw / downstream_cnt
 
-    # 3. Strictly-downstream (i > j) max & peakiness B_j = max_{i > j} A_{ij} / (mean_{i > j} A_{ij} + 1e-6)
     strict_lower = torch.tril(a_bar, diagonal=-1)
     max_down = strict_lower.amax(dim=0)
     down_cnt_strict = (downstream_cnt - 1.0).clamp(min=1.0)
     mean_down = strict_lower.sum(dim=0) / down_cnt_strict
     peakiness = max_down / (mean_down + 1e-6)
 
-    # 4. SnapKV observation-window score (attention from last 16 prefix tokens to every key j)
     obs_w = min(16, max(4, L // 16))
     snapkv_obs = a_bar[L - obs_w:, :].sum(dim=0)
 
-    # Diagnostics: correlation with token position j (measures early-position bias directly!)
     pos_f = torch.arange(L, device=device, dtype=torch.float32)
-    corr_raw_pos = float(torch.corrcoef(torch.stack([d_raw[4:], pos_f[4:]]))[0, 1].item())
-    corr_posnorm_pos = float(torch.corrcoef(torch.stack([m_posnorm[4:], pos_f[4:]]))[0, 1].item())
-    corr_peak_pos = float(torch.corrcoef(torch.stack([peakiness[4:], pos_f[4:]]))[0, 1].item())
+    corr_raw_pos = float(
+        torch.corrcoef(torch.stack([d_raw[4:], pos_f[4:]]))[0, 1].item()
+    )
+    corr_posnorm_pos = float(
+        torch.corrcoef(torch.stack([m_posnorm[4:], pos_f[4:]]))[0, 1].item()
+    )
+    corr_peak_pos = float(
+        torch.corrcoef(torch.stack([peakiness[4:], pos_f[4:]]))[0, 1].item()
+    )
 
     scores = {
         "raw_h2o": d_raw.cpu().tolist(),
@@ -197,14 +309,33 @@ def prefill_with_deconfounded_scores(
     return pkv, scores, diag
 
 
-def select_indices(L: int, keep_frac: float, policy: str, scores: Dict[str, List[float]]) -> List[int]:
+def select_indices(
+    L: int,
+    keep_frac: float,
+    policy: str,
+    scores: Dict[str, List[float]],
+) -> List[int]:
+    """Select sorted prefix token indices to keep under a deconfound policy.
+
+    Args:
+        L: Prefix sequence length.
+        keep_frac: Fraction of prefix tokens to retain in ``(0, 1]``.
+        policy: Base policy identifier (without ``_50``/``_25`` suffix).
+        scores: Per-token score vectors returned by
+            :func:`prefill_with_deconfounded_scores`.
+
+    Returns:
+        Sorted list of retained token indices in ``[0, L)``.
+
+    Raises:
+        ValueError: If ``policy`` is not recognized.
+    """
     k_keep = max(8, min(L, int(round(L * keep_frac))))
     sinks = list(range(min(4, k_keep)))
     non_sinks = list(range(len(sinks), L))
 
     if policy == "full_100":
         return list(range(L))
-    # --- Surgical 5% eviction deconfounders (keep 95%, always protect sinks 0..3!) ---
     if policy == "kill_bot5_raw_nosink4":
         n_kill = max(4, int(round(0.05 * L)))
         sc = scores["raw_h2o"]
@@ -236,7 +367,6 @@ def select_indices(L: int, keep_frac: float, policy: str, scores: Dict[str, List
         killed = set(sorted(non_sinks, key=lambda i: (-sc[i], i))[:n_kill])
         return [i for i in range(L) if i not in killed]
 
-    # --- Compression policies (50% and 25% KV budget) ---
     rem = max(0, k_keep - len(sinks))
     if policy == "streamingllm_sink4_lru":
         tail = list(range(max(len(sinks), L - rem), L)) if rem > 0 else []
@@ -245,7 +375,6 @@ def select_indices(L: int, keep_frac: float, policy: str, scores: Dict[str, List
         sc = scores["raw_h2o"]
         return sorted(sorted(range(L), key=lambda i: (-sc[i], i))[:k_keep])
     if policy == "sink4_invert_h2o":
-        # Direct opposite signal: keep sinks 0..3 + LOWEST cumulative D_j non-sinks!
         sc = scores["raw_h2o"]
         pick = sorted(non_sinks, key=lambda i: (sc[i], -i))[:rem]
         return sorted(set(sinks + pick))
@@ -254,12 +383,10 @@ def select_indices(L: int, keep_frac: float, policy: str, scores: Dict[str, List
         pick = sorted(non_sinks, key=lambda i: (-sc[i], i))[:rem]
         return sorted(set(sinks + pick))
     if policy == "sink4_posnorm_invert":
-        # Opposite signal AFTER position normalization: evict high-mean non-sink stopwords!
         sc = scores["posnorm_mean"]
         pick = sorted(non_sinks, key=lambda i: (sc[i], -i))[:rem]
         return sorted(set(sinks + pick))
     if policy == "sink4_peakiness_high":
-        # Keep sharp bursty needle tokens (high max/mean), evict flat always-on non-sink hubs!
         sc = scores["peakiness"]
         pick = sorted(non_sinks, key=lambda i: (-sc[i], i))[:rem]
         return sorted(set(sinks + pick))
@@ -269,7 +396,8 @@ def select_indices(L: int, keep_frac: float, policy: str, scores: Dict[str, List
         fixed = set(sinks + obs)
         cands = [i for i in range(L) if i not in fixed]
         sc = scores["snapkv_obs16"]
-        extra = sorted(cands, key=lambda i: (-sc[i], i))[:max(0, k_keep - len(fixed))]
+        need = max(0, k_keep - len(fixed))
+        extra = sorted(cands, key=lambda i: (-sc[i], i))[:need]
         return sorted(fixed | set(extra))
     if policy.startswith("sink4_lru50_"):
         n_rec = max(4, rem // 2)
@@ -305,10 +433,32 @@ def eval_greedy_from_cache(
     device: torch.device,
     max_new_tokens: int = 8,
 ) -> str:
+    """Greedily decode a 6-character authorization code from an evicted cache.
+
+    Args:
+        model: Frozen causal language model.
+        tokenizer: Hugging Face tokenizer paired with ``model``.
+        cache: Evicted ``DynamicCache`` representing the prefix.
+        query_ids: Token IDs of shape ``[1, Q]`` for the query prompt.
+        orig_prefix_len: Original prefix token length for RoPE offsets.
+        device: Execution device.
+        max_new_tokens: Maximum number of greedy decode steps.
+
+    Returns:
+        Extracted 6-character alphanumeric code if matched, otherwise the
+        first 12 stripped characters of the decoded output.
+    """
     q = query_ids.to(device)
     q_len = int(q.shape[1])
-    pos = torch.arange(orig_prefix_len, orig_prefix_len + q_len, device=device, dtype=torch.long).unsqueeze(0)
-    bout = model.model(input_ids=q, position_ids=pos, past_key_values=cache, use_cache=True)
+    pos = torch.arange(
+        orig_prefix_len,
+        orig_prefix_len + q_len,
+        device=device,
+        dtype=torch.long,
+    ).unsqueeze(0)
+    bout = model.model(
+        input_ids=q, position_ids=pos, past_key_values=cache, use_cache=True
+    )
     pkv = bout.past_key_values
     logits0 = model.lm_head(bout.last_hidden_state[:, -1:, :])[0, 0, :].float()
     gen = [int(torch.argmax(logits0).item())]
@@ -319,7 +469,12 @@ def eval_greedy_from_cache(
             break
         nxt = torch.tensor([[gen[-1]]], device=device, dtype=torch.long)
         npos = torch.tensor([[cur_pos]], device=device, dtype=torch.long)
-        b2 = model.model(input_ids=nxt, position_ids=npos, past_key_values=pkv, use_cache=True)
+        b2 = model.model(
+            input_ids=nxt,
+            position_ids=npos,
+            past_key_values=pkv,
+            use_cache=True,
+        )
         pkv = b2.past_key_values
         l2 = model.lm_head(b2.last_hidden_state[:, -1:, :])[0, 0, :]
         gen.append(int(torch.argmax(l2).item()))
@@ -339,25 +494,54 @@ def eval_continuation_nll_from_cache(
     orig_prefix_len: int,
     device: torch.device,
 ) -> Tuple[float, int]:
+    """Compute summed cross-entropy loss over continuation tokens from cache.
+
+    Args:
+        model: Frozen causal language model.
+        cache: Evicted ``DynamicCache`` representing the prefix.
+        cont_ids: Continuation token IDs of shape ``[1, C]``.
+        orig_prefix_len: Original prefix token length for RoPE offsets.
+        device: Execution device.
+
+    Returns:
+        Tuple ``(nll_sum, n_tokens)`` of summed negative log-likelihood in
+        nats and scored target token count.
+    """
     c = cont_ids.to(device)
     c_len = int(c.shape[1])
     if c_len < 2:
         return 0.0, 0
     inp = c[:, :-1]
     tgt = c[:, 1:]
-    pos = torch.arange(orig_prefix_len, orig_prefix_len + c_len - 1, device=device, dtype=torch.long).unsqueeze(0)
-    bout = model.model(input_ids=inp, position_ids=pos, past_key_values=cache, use_cache=True)
+    pos = torch.arange(
+        orig_prefix_len,
+        orig_prefix_len + c_len - 1,
+        device=device,
+        dtype=torch.long,
+    ).unsqueeze(0)
+    bout = model.model(
+        input_ids=inp, position_ids=pos, past_key_values=cache, use_cache=True
+    )
     logits = model.lm_head(bout.last_hidden_state).float()
-    loss = F.cross_entropy(logits.view(-1, logits.shape[-1]), tgt.view(-1), reduction="sum")
+    loss = F.cross_entropy(
+        logits.view(-1, logits.shape[-1]), tgt.view(-1), reduction="sum"
+    )
     return float(loss.item()), int(tgt.numel())
 
 
 def main() -> None:
+    """Parse CLI arguments and run the ``PVFT-INVERSE-ANCHOR-KV-01`` sweep.
+
+    Writes the structured JSON evidence report to ``--out-json`` and prints a
+    compact JSON completion summary with SHA-256 hash and kill-gate verdicts.
+    """
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", default="/mnt/nvme/models/Qwen3.5-4B")
-    ap.add_argument("--corpus-jsonl", default="/mnt/storage16tb/qwen_dyad_g1_ticktock/data/uncheatable_eval_dec2026_v1.jsonl")
+    ap.add_argument("--model-dir", default=DEFAULT_MODEL_DIR)
+    ap.add_argument("--corpus-jsonl", default=DEFAULT_CORPUS_JSONL)
     ap.add_argument("--out-json", required=True)
-    ap.add_argument("--dtype", choices=["fp32", "fp16", "bf16"], default="fp32")
+    ap.add_argument(
+        "--dtype", choices=["fp32", "fp16", "bf16"], default="fp32"
+    )
     ap.add_argument("--n-prose-docs", type=int, default=16)
     ap.add_argument("--seed", type=int, default=20261219)
     args = ap.parse_args()
@@ -365,10 +549,16 @@ def main() -> None:
     t0 = time.perf_counter()
     rng = random.Random(args.seed)
     device = torch.device("cuda:0")
-    dtype_map = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
+    dtype_map = {
+        "fp32": torch.float32,
+        "fp16": torch.float16,
+        "bf16": torch.bfloat16,
+    }
     dtype = dtype_map[args.dtype]
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.model_dir, trust_remote_code=True
+    )
     model = AutoModelForCausalLM.from_pretrained(
         args.model_dir,
         dtype=dtype,
@@ -391,14 +581,12 @@ def main() -> None:
 
     policies = [
         ("full_100", 1.00),
-        # Surgical 5% deconfounders
         ("kill_bot5_raw_nosink4", 0.95),
         ("kill_top5_raw_nosink4", 0.95),
         ("kill_bot5_posnorm_nosink4", 0.95),
         ("kill_top5_posnorm_nosink4", 0.95),
         ("kill_bot5_peakiness_nosink4", 0.95),
         ("kill_top5_peakiness_nosink4", 0.95),
-        # 50% KV budget
         ("streamingllm_sink4_lru_50", 0.50),
         ("h2o_direct_50", 0.50),
         ("sink4_invert_h2o_50", 0.50),
@@ -410,7 +598,6 @@ def main() -> None:
         ("sink4_lru50_posnorm_invert_50", 0.50),
         ("sink4_lru50_peakiness_50", 0.50),
         ("sink4_lru50_snapkv_50", 0.50),
-        # 25% KV budget
         ("streamingllm_sink4_lru_25", 0.25),
         ("h2o_direct_25", 0.25),
         ("sink4_invert_h2o_25", 0.25),
@@ -425,6 +612,14 @@ def main() -> None:
     ]
 
     def base_name(tag: str) -> str:
+        """Strip ``_50`` or ``_25`` budget suffixes from a policy tag.
+
+        Args:
+            tag: Full policy tag string.
+
+        Returns:
+            Base policy name accepted by :func:`select_indices`.
+        """
         for suf in ("_50", "_25"):
             if tag.endswith(suf):
                 return tag[:-len(suf)]
@@ -434,36 +629,68 @@ def main() -> None:
     # BENCHMARK A: K=16 Fact Recall (32 queries; pure_tock + hybrid)
     # =====================================================================
     bench_a: Dict[str, Any] = {}
-    for gdn_mode, keep_gdn in [("pure_tock_kv_only", False), ("hybrid_tock_plus_gdn", True)]:
+    modes = [("pure_tock_kv_only", False), ("hybrid_tock_plus_gdn", True)]
+    for gdn_mode, keep_gdn in modes:
         hits: Dict[str, List[bool]] = {tag: [] for tag, _ in policies}
         for doc_i in range(2):
             lines = []
             ents = []
             for idx in range(16):
-                ent_id = f"{ENTITY_ROOTS[(doc_i * 16 + idx) % len(ENTITY_ROOTS)]}-{1000 + doc_i * 100 + idx * 7}"
+                root = ENTITY_ROOTS[(doc_i * 16 + idx) % len(ENTITY_ROOTS)]
+                ent_id = f"{root}-{1000 + doc_i * 100 + idx * 7}"
                 code = "".join(rng.choice(CODE_ALPHABET) for _ in range(6))
                 lines.append(f"RECORD {ent_id} AUTH_CODE={code}.")
                 ents.append({"id": ent_id, "code": code})
                 if (idx + 1) % 4 == 0:
-                    lines.append(docs[(doc_i * 4 + idx // 4) % len(docs)][:1100])
+                    filler_idx = (doc_i * 4 + idx // 4) % len(docs)
+                    lines.append(docs[filler_idx][:1100])
             text = "ARCHIVE START.\n" + "\n".join(lines) + "\n"
-            pref_ids = tokenizer(text, return_tensors="pt", add_special_tokens=True)["input_ids"]
+            pref_ids = tokenizer(
+                text, return_tensors="pt", add_special_tokens=True
+            )["input_ids"]
             L_pref = int(pref_ids.shape[1])
-            full_pkv, scores, _ = prefill_with_deconfounded_scores(model, pref_ids, tock_layers, device)
+            full_pkv, scores, _ = prefill_with_deconfounded_scores(
+                model, pref_ids, tock_layers, device
+            )
             for tag, frac in policies:
                 keep_idx = select_indices(L_pref, frac, base_name(tag), scores)
                 for ent in ents:
-                    q_txt = f"\nQuestion: What is the exact 6-character AUTH_CODE for {ent['id']}?\nAnswer: "
-                    q_ids = tokenizer(q_txt, return_tensors="pt", add_special_tokens=False)["input_ids"]
-                    ev_cache = clone_and_evict_kv_cache(model, full_pkv, tock_layers, gdn_layers, keep_idx, device, keep_gdn_state=keep_gdn)
-                    pred = eval_greedy_from_cache(model, tokenizer, ev_cache, q_ids, L_pref, device, max_new_tokens=8)
+                    q_txt = (
+                        "\nQuestion: What is the exact 6-character "
+                        f"AUTH_CODE for {ent['id']}?\nAnswer: "
+                    )
+                    q_ids = tokenizer(
+                        q_txt, return_tensors="pt", add_special_tokens=False
+                    )["input_ids"]
+                    ev_cache = clone_and_evict_kv_cache(
+                        model,
+                        full_pkv,
+                        tock_layers,
+                        gdn_layers,
+                        keep_idx,
+                        device,
+                        keep_gdn_state=keep_gdn,
+                    )
+                    pred = eval_greedy_from_cache(
+                        model,
+                        tokenizer,
+                        ev_cache,
+                        q_ids,
+                        L_pref,
+                        device,
+                        max_new_tokens=8,
+                    )
                     hits[tag].append(pred == ent["code"])
                     del ev_cache
             del full_pkv
             torch.cuda.empty_cache()
 
         bench_a[gdn_mode] = {
-            tag: {"hits": sum(arr), "total": len(arr), "acc": round(sum(arr) / max(1, len(arr)), 4)}
+            tag: {
+                "hits": sum(arr),
+                "total": len(arr),
+                "acc": round(sum(arr) / max(1, len(arr)), 4),
+            }
             for tag, arr in hits.items()
         }
 
@@ -482,12 +709,24 @@ def main() -> None:
         split = len(toks) // 2
         pref = torch.tensor([toks[:split]], dtype=torch.long)
         cont = torch.tensor([toks[split:]], dtype=torch.long)
-        full_pkv, scores, diag = prefill_with_deconfounded_scores(model, pref, tock_layers, device)
+        full_pkv, scores, diag = prefill_with_deconfounded_scores(
+            model, pref, tock_layers, device
+        )
         diags.append(diag)
         for tag, frac in policies:
             keep_idx = select_indices(split, frac, base_name(tag), scores)
-            ev_cache = clone_and_evict_kv_cache(model, full_pkv, tock_layers, gdn_layers, keep_idx, device, keep_gdn_state=True)
-            ns, nt = eval_continuation_nll_from_cache(model, ev_cache, cont, split, device)
+            ev_cache = clone_and_evict_kv_cache(
+                model,
+                full_pkv,
+                tock_layers,
+                gdn_layers,
+                keep_idx,
+                device,
+                keep_gdn_state=True,
+            )
+            ns, nt = eval_continuation_nll_from_cache(
+                model, ev_cache, cont, split, device
+            )
             nll_sum[tag] += ns
             tok_sum[tag] += nt
             per_doc[tag].append(ns / max(1, nt))
@@ -507,24 +746,40 @@ def main() -> None:
         }
 
     def wins(a: str, b: str) -> int:
+        """Count held-out docs where policy ``a`` has lower NLL than ``b``.
+
+        Args:
+            a: Candidate policy tag.
+            b: Baseline policy tag.
+
+        Returns:
+            Number of paired documents where ``per_doc[a] < per_doc[b]``.
+        """
         return sum(1 for x, y in zip(per_doc[a], per_doc[b]) if x < y)
 
     n_docs = len(diags)
     d_top_raw = prose_summary["kill_top5_raw_nosink4"]["delta_nll_vs_full"]
-    d_bot_raw = max(1e-6, prose_summary["kill_bot5_raw_nosink4"]["delta_nll_vs_full"])
+    d_bot_raw = max(
+        1e-6, prose_summary["kill_bot5_raw_nosink4"]["delta_nll_vs_full"]
+    )
     d_top_pn = prose_summary["kill_top5_posnorm_nosink4"]["delta_nll_vs_full"]
-    d_bot_pn = max(1e-6, prose_summary["kill_bot5_posnorm_nosink4"]["delta_nll_vs_full"])
-    d_top_pk = prose_summary["kill_top5_peakiness_nosink4"]["delta_nll_vs_full"]
-    d_bot_pk = max(1e-6, prose_summary["kill_bot5_peakiness_nosink4"]["delta_nll_vs_full"])
+    d_bot_pn_raw = prose_summary["kill_bot5_posnorm_nosink4"][
+        "delta_nll_vs_full"
+    ]
+    d_bot_pn = max(1e-6, d_bot_pn_raw)
+    d_top_pk = prose_summary["kill_top5_peakiness_nosink4"][
+        "delta_nll_vs_full"
+    ]
+    d_bot_pk = max(
+        1e-6, prose_summary["kill_bot5_peakiness_nosink4"]["delta_nll_vs_full"]
+    )
 
     ratio_raw = d_top_raw / d_bot_raw
     ratio_pn = d_top_pn / d_bot_pn
     ratio_pk = d_top_pk / d_bot_pk
 
-    # G1: Does opposite signal survive position normalization (< 0.5x damage when killing top5 posnorm)?
-    g1_survives_deconfound = (ratio_pn < 0.5)
+    g1_survives_deconfound = ratio_pn < 0.5
 
-    # G2: Does ANY inverse/opposite/peakiness policy beat StreamingLLM Sink4+LRU on prose at 25% KV (>=12/16 docs & lower NLL)?
     inv_cands_25 = [
         "sink4_invert_h2o_25",
         "sink4_posnorm_invert_25",
@@ -532,28 +787,51 @@ def main() -> None:
         "sink4_lru50_posnorm_invert_25",
         "sink4_lru50_peakiness_25",
     ]
+    stream_nll_25 = prose_summary["streamingllm_sink4_lru_25"]["mean_nll_nats"]
     g2_winners = [
-        c for c in inv_cands_25
+        c
+        for c in inv_cands_25
         if wins(c, "streamingllm_sink4_lru_25") >= 12
-        and prose_summary[c]["mean_nll_nats"] < prose_summary["streamingllm_sink4_lru_25"]["mean_nll_nats"]
+        and prose_summary[c]["mean_nll_nats"] < stream_nll_25
     ]
     g2_pass = len(g2_winners) > 0
 
-    # G3: Does ANY inverse/peakiness/posnorm policy beat BOTH H2O and StreamingLLM by >=+10pp AND match/beat SnapKV on K=16 recall at 25% KV?
     p_pure = bench_a["pure_tock_kv_only"]
     p_hyb = bench_a["hybrid_tock_plus_gdn"]
-    all_new_25 = inv_cands_25 + ["sink4_posnorm_high_25", "sink4_lru50_posnorm_high_25"]
+    all_new_25 = inv_cands_25 + [
+        "sink4_posnorm_high_25",
+        "sink4_lru50_posnorm_high_25",
+    ]
+    base_pure_25 = max(
+        p_pure["h2o_direct_25"]["acc"],
+        p_pure["streamingllm_sink4_lru_25"]["acc"],
+    )
+    base_hyb_25 = max(
+        p_hyb["h2o_direct_25"]["acc"],
+        p_hyb["streamingllm_sink4_lru_25"]["acc"],
+    )
     g3_winners_pure = [
-        c for c in all_new_25
-        if p_pure[c]["acc"] >= max(p_pure["h2o_direct_25"]["acc"], p_pure["streamingllm_sink4_lru_25"]["acc"]) + 0.10
+        c
+        for c in all_new_25
+        if p_pure[c]["acc"] >= base_pure_25 + 0.10
         and p_pure[c]["acc"] >= p_pure["sink4_snapkv_obs16_25"]["acc"]
     ]
     g3_winners_hyb = [
-        c for c in all_new_25
-        if p_hyb[c]["acc"] >= max(p_hyb["h2o_direct_25"]["acc"], p_hyb["streamingllm_sink4_lru_25"]["acc"]) + 0.10
+        c
+        for c in all_new_25
+        if p_hyb[c]["acc"] >= base_hyb_25 + 0.10
         and p_hyb[c]["acc"] >= p_hyb["sink4_snapkv_obs16_25"]["acc"]
     ]
     g3_pass = (len(g3_winners_pure) > 0) or (len(g3_winners_hyb) > 0)
+
+    n_den = max(1, n_docs)
+    g1_verdict = (
+        "SURVIVED_REAL_REDUNDANCY"
+        if g1_survives_deconfound
+        else "FALSIFIED_POSITION_BIAS"
+    )
+    snapkv_wins = wins("sink4_snapkv_obs16_25", "streamingllm_sink4_lru_25")
+    g3_key = "G3_INVERSE_OR_PEAKINESS_BEATS_H2O_STREAMING_SNAPKV_RECALL_25PCT"
 
     report = {
         "schema_version": "pvft-inverse-anchor-kv-01/v1",
@@ -563,26 +841,38 @@ def main() -> None:
         "gpu": torch.cuda.get_device_name(device),
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "position_bias_diagnostics": {
-            "mean_corr_raw_h2o_vs_pos_nosink4": round(sum(d["corr_raw_h2o_vs_pos_nosink4"] for d in diags) / max(1, n_docs), 4),
-            "mean_corr_posnorm_vs_pos_nosink4": round(sum(d["corr_posnorm_vs_pos_nosink4"] for d in diags) / max(1, n_docs), 4),
-            "mean_corr_peakiness_vs_pos_nosink4": round(sum(d["corr_peakiness_vs_pos_nosink4"] for d in diags) / max(1, n_docs), 4),
+            "mean_corr_raw_h2o_vs_pos_nosink4": round(
+                sum(d["corr_raw_h2o_vs_pos_nosink4"] for d in diags) / n_den,
+                4,
+            ),
+            "mean_corr_posnorm_vs_pos_nosink4": round(
+                sum(d["corr_posnorm_vs_pos_nosink4"] for d in diags) / n_den,
+                4,
+            ),
+            "mean_corr_peakiness_vs_pos_nosink4": round(
+                sum(d["corr_peakiness_vs_pos_nosink4"] for d in diags) / n_den,
+                4,
+            ),
         },
         "kill_gates": {
             "G1_OPPOSITE_SIGNAL_SURVIVES_POSITION_DECONFOUND": {
-                "verdict": "SURVIVED_REAL_REDUNDANCY" if g1_survives_deconfound else "FALSIFIED_POSITION_BIAS",
+                "verdict": g1_verdict,
                 "raw_top5_vs_bot5_ratio": round(ratio_raw, 3),
                 "posnorm_top5_vs_bot5_ratio": round(ratio_pn, 3),
                 "peakiness_top5_vs_bot5_ratio": round(ratio_pk, 3),
                 "delta_nll_top5_posnorm": d_top_pn,
-                "delta_nll_bot5_posnorm": prose_summary["kill_bot5_posnorm_nosink4"]["delta_nll_vs_full"],
+                "delta_nll_bot5_posnorm": d_bot_pn_raw,
             },
             "G2_INVERSE_SIGNAL_BEATS_STREAMINGLLM_PROSE_25PCT": {
                 "verdict": "SURVIVED" if g2_pass else "FALSIFIED",
                 "winners": g2_winners,
-                "wins_vs_streamingllm_25": {c: f"{wins(c, 'streamingllm_sink4_lru_25')}/{n_docs}" for c in inv_cands_25},
-                "wins_snapkv_vs_streamingllm_25": f"{wins('sink4_snapkv_obs16_25', 'streamingllm_sink4_lru_25')}/{n_docs}",
+                "wins_vs_streamingllm_25": {
+                    c: f"{wins(c, 'streamingllm_sink4_lru_25')}/{n_docs}"
+                    for c in inv_cands_25
+                },
+                "wins_snapkv_vs_streamingllm_25": f"{snapkv_wins}/{n_docs}",
             },
-            "G3_INVERSE_OR_PEAKINESS_BEATS_H2O_STREAMING_SNAPKV_RECALL_25PCT": {
+            g3_key: {
                 "verdict": "SURVIVED" if g3_pass else "FALSIFIED",
                 "winners_pure": g3_winners_pure,
                 "winners_hybrid": g3_winners_hyb,
@@ -599,13 +889,16 @@ def main() -> None:
     out_p.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
     out_p.write_bytes(raw)
-    print(json.dumps({
+    summary = {
         "status": "COMPLETE",
         "elapsed_s": report["elapsed_s"],
         "out_json": str(out_p),
         "sha256": sha256_bytes(raw),
-        "kill_gates": {k: v["verdict"] for k, v in report["kill_gates"].items()},
-    }, indent=2))
+        "kill_gates": {
+            k: v["verdict"] for k, v in report["kill_gates"].items()
+        },
+    }
+    print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":

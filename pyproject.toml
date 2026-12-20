@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atlas-sacred-wuu-kv-falsifier"
+version = "0.1.0"
+description = "Pre-registered KV-cache geometry, lattice quantization, and eviction falsification harness for frozen Qwen3.5-4B."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Atlas 3D Support Solutions (Atlas3DSS)" },
+]
+dependencies = [
+    "torch>=2.4.0",
+    "transformers>=5.0.0",
+]
+
+[tool.setuptools]
+py-modules = []
